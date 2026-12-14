@@ -29,6 +29,7 @@ SERVED_MODEL=deepseek-v4.1-flash
 WEIGHT_FILES=85
 WEIGHT_BYTES=510311319797
 MIN_FREE_GB=150
+START_DELAY_SECONDS=${START_DELAY_SECONDS:-60}
 HOLD=$HOME/spark-hold.json
 HOLDER=${HOLDER:-justin}
 LIVE_MAP=config/nodes-switched.local.json
@@ -540,6 +541,10 @@ main() {
       hold_take
       hold_heartbeat_start
       prepare_map
+      if [ "$START_DELAY_SECONDS" -gt 0 ]; then
+        log "waiting ${START_DELAY_SECONDS}s before preflight (lets the caller's last request finish)"
+        sleep "$START_DELAY_SECONDS"
+      fi
       if ! preflight; then
         hold_remove
         die "preflight failed; nothing changed"
