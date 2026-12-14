@@ -62,12 +62,15 @@ old = d["models"]["v41-flash-1017"]
 new = d["models"]["v41-flash-1214"]
 home = os.environ["HOME"]
 ready = urllib.parse.urlparse(d["deployment"]["ready_url"])
-print(d["container"]["name"])
-print(d["container"]["image"])
-print(f"{ready.scheme}://{ready.netloc}")
-print(home + "/" + old["hub"].replace("{home}/", "").rstrip("/") if old["hub"].startswith("{home}/") else old["hub"])
-print(old["snapshot"])
-print(new["snapshot"])
+weights_root = old["hub"].replace("{home}", home).rstrip("/")
+print("\t".join([
+    d["container"]["name"],
+    d["container"]["image"],
+    f"{ready.scheme}://{ready.netloc}",
+    weights_root,
+    old["snapshot"],
+    new["snapshot"],
+]))
 PY
 }
 
