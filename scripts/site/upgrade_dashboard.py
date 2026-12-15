@@ -64,7 +64,9 @@ def discover_runs(root: Path) -> list[Path]:
     for pattern in RUN_PATTERNS:
         for state in root.glob(pattern):
             try:
-                seen[state.parent] = state.stat().st_mtime
+                run_dir = state.parent.resolve()
+                if (run_dir / "state").is_file():
+                    seen[run_dir] = (run_dir / "state").stat().st_mtime
             except OSError:
                 pass
     for pattern in ("results/private/upgrade-*/latest", "results/private/deploy-*/latest"):
@@ -200,9 +202,39 @@ def build_snapshot(root: Path, model_url: str, hold_path: Path, run_dir: Path | 
     if start:
         elapsed = int(((end or datetime.now(timezone.utc)) - start).total_seconds())
     doctor = read_text(run_dir / "doctor-live.txt")
+    doctor_before = read_text(run_dir / "doctor-before.txt")
     bench_status = read_text(run_dir / "bench-status.txt").strip()
     if not bench_status:
         bench_status = "passed (see log)" if "bench passed" in log_text[-20_000:] else ""
+    probes = []
+    for line in read_text(run_dir / "probes.log").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            probes.append({
+                "ts": parts[0],
+                "status": parts[1],
+                "name": parts[2],
+                "detail": "\t".join(parts[3:]),
+            })
+    metrics = []
+    metrics_phase = ""
+    for filename, phase in (("metrics-after.log", "after"), ("metrics-before.log", "before")):
+        raw = read_text(run_dir / filename).strip()
+        if not raw:
+            continue
+        for line in raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 6:
+                metrics.append({
+                    "ts": parts[0],
+                    "phase": parts[1],
+                    "node": parts[2],
+                    "mem_available_gib": parts[3],
+                    "swap_used_gib": parts[4],
+                    "gpu": parts[5],
+                })
+        metrics_phase = phase
+        break
     snap["run"] = {
         "key": run_key(run_dir),
         "name": run_dir.parent.name,
@@ -216,8 +248,12 @@ def build_snapshot(root: Path, model_url: str, hold_path: Path, run_dir: Path | 
         "log_mtime": datetime.fromtimestamp((run_dir / "swap.log").stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if (run_dir / "swap.log").exists() else "",
         "doctor_warnings": sum(1 for line in doctor.splitlines() if line.startswith("WARN")),
         "doctor_errors": sum(1 for line in doctor.splitlines() if line.startswith("ERROR")),
+        "doctor_before_warnings": sum(1 for line in doctor_before.splitlines() if line.startswith("WARN")),
         "bench_status": bench_status,
         "has_doctor": bool(doctor),
+        "probes": probes,
+        "metrics": metrics,
+        "metrics_phase": metrics_phase,
     }
     return snap
 
@@ -265,10 +301,50 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
             for ts, st in run["states"]
         ) or '<tr><td colspan="2">no state transitions recorded</td></tr>'
         doctor_html = (
-            f'{esc(run["doctor_warnings"])} warnings, {esc(run["doctor_errors"])} errors'
+            f'{esc(run["doctor_warnings"])} warnings after, {esc(run.get("doctor_before_warnings", 0))} before'
             if run["has_doctor"] else "not recorded"
         )
         bench_html = esc(run["bench_status"] or "not recorded")
+        probes = run.get("probes") or []
+        if probes:
+            probe_rows = []
+            for p in probes:
+                cls = {"PASS": "ok", "FAIL": "err"}.get(p["status"], "warn")
+                probe_rows.append(
+                    f'<tr><td><span class="badge {cls}">{esc(p["status"])}</span></td>'
+                    f'<td class="mono">{esc(p["name"])}</td><td>{esc(p["detail"])}</td></tr>'
+                )
+            probes_html = (
+                '<div class="scroll"><table><thead><tr><th>Status</th><th>Probe</th><th>Detail</th></tr></thead>'
+                f'<tbody>{"".join(probe_rows)}</tbody></table></div>'
+            )
+        else:
+            probes_html = '<div class="muted">no probes recorded</div>'
+        latest_metrics = {}
+        for item in run.get("metrics") or []:
+            latest_metrics[item["node"]] = item
+        if latest_metrics:
+            metric_rows = []
+            for node, item in latest_metrics.items():
+                gpu = (item.get("gpu") or "").split(",")
+                temp = gpu[0] if len(gpu) > 0 and gpu[0] not in ("", "na") else NO_REF
+                power = gpu[1] if len(gpu) > 1 and gpu[1] != "na" else NO_REF
+                clock = gpu[2] if len(gpu) > 2 and gpu[2] != "na" else NO_REF
+                metric_rows.append(
+                    f'<tr><td class="mono">{esc(node)}</td>'
+                    f'<td>{esc(item.get("mem_available_gib", NO_REF))}</td>'
+                    f'<td>{esc(item.get("swap_used_gib", NO_REF))}</td>'
+                    f'<td>{esc(temp)}</td><td>{esc(power)}</td><td>{esc(clock)}</td></tr>'
+                )
+            metrics_html = (
+                '<div class="scroll"><table><thead><tr><th>Node</th><th>Mem avail GiB</th><th>Swap GiB</th>'
+                '<th>GPU C</th><th>Power W</th><th>SM MHz</th></tr></thead>'
+                f'<tbody>{"".join(metric_rows)}</tbody></table></div>'
+            )
+            metrics_title = f'Metrics ({run.get("metrics_phase", "latest")})'
+        else:
+            metrics_html = '<div class="muted">no metrics recorded</div>'
+            metrics_title = "Metrics"
     else:
         state = "unknown"
         state_html = '<span class="badge err">NO RUN</span>'
@@ -278,6 +354,9 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
         timeline = '<tr><td colspan="2">no run selected</td></tr>'
         doctor_html = NO_REF
         bench_html = NO_REF
+        probes_html = '<div class="muted">no run selected</div>'
+        metrics_html = '<div class="muted">no run selected</div>'
+        metrics_title = "Metrics"
 
     if model.get("ok"):
         model_html = f'<div class="mono">{esc(model.get("id"))}</div><div class="muted">{esc(model.get("root"))}</div>'
@@ -360,6 +439,7 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
   border-bottom: 1px solid var(--border); color: var(--fg); }}
 .runs a.selected {{ color: var(--accent); font-weight: 600; }}
 .stack {{ display: flex; flex-direction: column; gap: 8px; }}
+.scroll {{ max-height: 360px; overflow: auto; }}
 </style>
 </head>
 <body>
@@ -412,10 +492,22 @@ th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
   </section>
 </div>
 
+<div class="grid" style="margin-top:14px">
+  <section class="card">
+    <h2>Probes</h2>
+    {probes_html}
+  </section>
+  <section class="card">
+    <h2>{esc(metrics_title)}</h2>
+    {metrics_html}
+  </section>
+</div>
+
 <section class="card" style="margin-top:14px">
   <h2>Latest log</h2>
-  <pre>{log_html}</pre>
+  <pre id="log">{log_html}</pre>
 </section>
+<script>const log = document.getElementById("log"); log.scrollTop = log.scrollHeight;</script>
 </body>
 </html>
 """
