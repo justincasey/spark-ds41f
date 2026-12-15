@@ -283,6 +283,53 @@ def badge_class(state: str) -> str:
     return "active"
 
 
+def cluster_rows_html(cluster: dict) -> str:
+    lines = cluster.get("lines") or ["no status"]
+    rows = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            node = parts[0]
+            fields = parts[1].split("|")
+            container = fields[0] if fields else ""
+            image = fields[1] if len(fields) > 1 else ""
+            status = fields[2] if len(fields) > 2 else ""
+            guard = parts[2] if len(parts) > 2 else ""
+            guard_text = guard.replace("=", " ")
+            rows.append(
+                '<div class="node-row">'
+                f'<span class="mono node-name">{esc(node)}</span>'
+                '<span class="node-detail">'
+                f'<span class="mono">{esc(container)}</span>'
+                f'<span class="mono muted">{esc(image)}</span>'
+                f'<span class="node-status">{esc(status)}</span>'
+                '</span>'
+                f'<span class="node-guard">{esc(guard_text)}</span>'
+                '</div>'
+            )
+        else:
+            rows.append(f'<div class="mono muted raw-line">{esc(line)}</div>')
+    return "".join(rows)
+
+
+def timeline_html(states: list[tuple[str, str]]) -> str:
+    if not states:
+        return '<li class="timeline-empty">no state transitions recorded</li>'
+    items = []
+    last = len(states) - 1
+    for index, (ts, state) in enumerate(states):
+        current = " current" if index == last else ""
+        dot = f'<span class="dot {badge_class(state)}" aria-hidden="true"></span>' if index == last else '<span class="dot past" aria-hidden="true"></span>'
+        items.append(
+            f'<li class="timeline-item{current}">'
+            f'<time class="mono timeline-time" datetime="{esc(ts)}">{esc(ts)}</time>'
+            f'{dot}'
+            f'<span class="timeline-state">{esc(state)}</span>'
+            '</li>'
+        )
+    return "".join(items)
+
+
 def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> str:
     run = snap.get("run")
     model = snap.get("model") or {}
@@ -292,14 +339,14 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
 
     if run:
         state = run["state"]
-        state_html = f'<span class="badge {badge_class(state)}">{esc(state)}</span>'
+        state_text = state
+        state_cls = badge_class(state)
         title = f'{esc(run["name"])} / {esc(run["id"])}'
         elapsed = fmt_elapsed(run["elapsed_seconds"])
         log_html = esc(run["log_tail"] or "(no log yet)")
-        timeline = "".join(
-            f'<tr><td class="mono">{esc(ts)}</td><td>{esc(st)}</td></tr>'
-            for ts, st in run["states"]
-        ) or '<tr><td colspan="2">no state transitions recorded</td></tr>'
+        timeline = timeline_html(run["states"])
+        stages_meta = f'{len(run["states"])} stages' if run["states"] else ""
+        log_meta = f'{len(run["log_tail"].splitlines())} lines' if run["log_tail"] else ""
         doctor_html = (
             f'{esc(run["doctor_warnings"])} warnings after, {esc(run.get("doctor_before_warnings", 0))} before'
             if run["has_doctor"] else "not recorded"
@@ -307,19 +354,32 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
         bench_html = esc(run["bench_status"] or "not recorded")
         probes = run.get("probes") or []
         if probes:
+            passed = sum(1 for p in probes if p["status"] == "PASS")
+            failed = sum(1 for p in probes if p["status"] == "FAIL")
+            skipped = sum(1 for p in probes if p["status"] == "SKIP")
+            parts = [f"{len(probes)} probes", f"{passed} passed"]
+            if failed:
+                parts.append(f"{failed} failed")
+            if skipped:
+                parts.append(f"{skipped} skipped")
+            probe_meta = " · ".join(parts)
             probe_rows = []
             for p in probes:
                 cls = {"PASS": "ok", "FAIL": "err"}.get(p["status"], "warn")
                 probe_rows.append(
-                    f'<tr><td><span class="badge {cls}">{esc(p["status"])}</span></td>'
-                    f'<td class="mono">{esc(p["name"])}</td><td>{esc(p["detail"])}</td></tr>'
+                    f'<tr><td class="status-cell"><span class="dot {cls}" aria-hidden="true"></span>'
+                    f'<span class="status-text">{esc(p["status"])}</span></td>'
+                    f'<td class="mono probe-name">{esc(p["name"])}</td>'
+                    f'<td class="probe-detail">{esc(p["detail"])}</td></tr>'
                 )
             probes_html = (
-                '<div class="scroll"><table><thead><tr><th>Status</th><th>Probe</th><th>Detail</th></tr></thead>'
+                '<div class="table-wrap"><table class="data-table probes-table">'
+                '<thead><tr><th scope="col">Status</th><th scope="col">Probe</th><th scope="col">Detail</th></tr></thead>'
                 f'<tbody>{"".join(probe_rows)}</tbody></table></div>'
             )
         else:
-            probes_html = '<div class="muted">no probes recorded</div>'
+            probe_meta = "0 probes"
+            probes_html = '<div class="empty-state">no probes recorded</div>'
         latest_metrics = {}
         for item in run.get("metrics") or []:
             latest_metrics[item["node"]] = item
@@ -332,60 +392,78 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
                 clock = gpu[2] if len(gpu) > 2 and gpu[2] != "na" else NO_REF
                 metric_rows.append(
                     f'<tr><td class="mono">{esc(node)}</td>'
-                    f'<td>{esc(item.get("mem_available_gib", NO_REF))}</td>'
-                    f'<td>{esc(item.get("swap_used_gib", NO_REF))}</td>'
-                    f'<td>{esc(temp)}</td><td>{esc(power)}</td><td>{esc(clock)}</td></tr>'
+                    f'<td class="num" data-label="Mem avail GiB">{esc(item.get("mem_available_gib", NO_REF))}</td>'
+                    f'<td class="num" data-label="Swap GiB">{esc(item.get("swap_used_gib", NO_REF))}</td>'
+                    f'<td class="num" data-label="GPU C">{esc(temp)}</td>'
+                    f'<td class="num" data-label="Power W">{esc(power)}</td>'
+                    f'<td class="num" data-label="SM MHz">{esc(clock)}</td></tr>'
                 )
             metrics_html = (
-                '<div class="scroll"><table><thead><tr><th>Node</th><th>Mem avail GiB</th><th>Swap GiB</th>'
-                '<th>GPU C</th><th>Power W</th><th>SM MHz</th></tr></thead>'
+                '<div class="table-wrap"><table class="data-table metrics-table">'
+                '<thead><tr><th scope="col">Node</th><th scope="col" class="num">Mem avail GiB</th><th scope="col" class="num">Swap GiB</th>'
+                '<th scope="col" class="num">GPU C</th><th scope="col" class="num">Power W</th><th scope="col" class="num">SM MHz</th></tr></thead>'
                 f'<tbody>{"".join(metric_rows)}</tbody></table></div>'
             )
             metrics_title = f'Metrics ({run.get("metrics_phase", "latest")})'
         else:
-            metrics_html = '<div class="muted">no metrics recorded</div>'
+            metrics_html = '<div class="empty-state">no metrics recorded</div>'
             metrics_title = "Metrics"
     else:
-        state = "unknown"
-        state_html = '<span class="badge err">NO RUN</span>'
+        state = "NO RUN"
+        state_text = "NO RUN"
+        state_cls = "err"
         title = "no upgrade or feature-change run found"
         elapsed = NO_REF
         log_html = "(no run artifacts under results/private/upgrade-* or deploy-*)"
-        timeline = '<tr><td colspan="2">no run selected</td></tr>'
+        timeline = '<li class="timeline-empty">no run selected</li>'
+        stages_meta = ""
+        log_meta = ""
         doctor_html = NO_REF
         bench_html = NO_REF
-        probes_html = '<div class="muted">no run selected</div>'
-        metrics_html = '<div class="muted">no run selected</div>'
+        probes_html = '<div class="empty-state">no run selected</div>'
+        probe_meta = ""
+        metrics_html = '<div class="empty-state">no run selected</div>'
         metrics_title = "Metrics"
 
     if model.get("ok"):
-        model_html = f'<div class="mono">{esc(model.get("id"))}</div><div class="muted">{esc(model.get("root"))}</div>'
+        model_html = (
+            '<div class="kv-main"><span class="dot ok" aria-hidden="true"></span>'
+            f'<span class="mono">{esc(model.get("id"))}</span></div>'
+            f'<div class="model-root mono">{esc(model.get("root"))}</div>'
+        )
     else:
-        model_html = f'<div class="badge err">API DOWN</div><div class="muted">{esc(model.get("error", ""))}</div>'
+        model_html = (
+            '<div class="kv-main"><span class="dot err" aria-hidden="true"></span>'
+            '<span class="status-text">API DOWN</span></div>'
+            f'<div class="model-root mono">{esc(model.get("error", ""))}</div>'
+        )
 
     if hold:
         hold_html = (
-            f'<div>holder <b>{esc(hold.get("holder", "?"))}</b></div>'
-            f'<div class="muted">since {esc(hold.get("since", "?"))} · expected end {esc(hold.get("expected_end", "?"))}</div>'
-            f'<div class="muted">heartbeat {esc(hold.get("heartbeat", "?"))}</div>'
+            '<dl class="field-list">'
+            f'<div><dt>holder</dt><dd><b>{esc(hold.get("holder", "?"))}</b></dd></div>'
+            f'<div><dt>since</dt><dd class="mono">{esc(hold.get("since", "?"))}</dd></div>'
+            f'<div><dt>expected end</dt><dd class="mono">{esc(hold.get("expected_end", "?"))}</dd></div>'
+            f'<div><dt>heartbeat</dt><dd class="mono">{esc(hold.get("heartbeat", "?"))}</dd></div>'
+            '</dl>'
         )
     else:
-        hold_html = '<div class="muted">no hold file</div>'
+        hold_html = '<div class="empty-state">no hold file</div>'
 
-    cluster_rows = "".join(
-        f'<div class="mono">{esc(line)}</div>' for line in (cluster.get("lines") or ["no status"])
-    )
+    cluster_html = cluster_rows_html(cluster)
 
     run_links = []
     for path in runs[:12]:
         key = run_key(path)
         _, st = read_state(path)
-        cls = "selected" if key == selected else ""
+        cls = " selected" if key == selected else ""
         run_links.append(
-            f'<a class="{cls}" href="/?run={quote(key)}"><span>{esc(key)}</span>'
-            f'<span class="badge {badge_class(st)}">{esc(st)}</span></a>'
+            f'<a class="run-row{cls}" href="/?run={quote(key)}">'
+            f'<span class="run-key">{esc(key)}</span>'
+            f'<span class="run-state"><span class="dot {badge_class(st)}" aria-hidden="true"></span>{esc(st)}</span>'
+            '</a>'
         )
-    runs_html = "".join(run_links) or '<div class="muted">no runs</div>'
+    runs_html = "".join(run_links) or '<div class="empty-state">no runs</div>'
 
     return f"""<!doctype html>
 <html lang="en">
@@ -396,118 +474,337 @@ def render_html(snap: dict, runs: list[Path], selected: str, refresh: int) -> st
 <title>Spark Upgrade Dashboard</title>
 <style>
 :root {{
-  color-scheme: light dark;
-  --bg: #f6f7f9; --card: #ffffff; --fg: #111827; --muted: #6b7280;
-  --border: #e5e7eb; --accent: #2563eb; --ok: #15803d; --warn: #b45309;
-  --err: #b91c1c; --code: #f3f4f6;
+  color-scheme: dark;
+  --bg: #070b10;
+  --surface: #0d141c;
+  --surface-2: #111a24;
+  --surface-3: #0a1017;
+  --border: #1b2835;
+  --border-strong: #2b3d4f;
+  --fg: #e8eff6;
+  --muted: #8ea2b5;
+  --accent: #70b8ff;
+  --ok: #63d6a2;
+  --warn: #eab55e;
+  --err: #ff8585;
+  --selection: #1f3b54;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }}
-@media (prefers-color-scheme: dark) {{
+@media (prefers-color-scheme: light) {{
   :root {{
-    --bg: #0b1020; --card: #121a2c; --fg: #e5e7eb; --muted: #94a3b8;
-    --border: #263248; --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24;
-    --err: #f87171; --code: #0f172a;
+    color-scheme: light;
+    --bg: #f3f5f8;
+    --surface: #ffffff;
+    --surface-2: #f7f9fc;
+    --surface-3: #f1f5f9;
+    --border: #dce4ed;
+    --border-strong: #c3cfdb;
+    --fg: #101820;
+    --muted: #556577;
+    --accent: #1b5fbf;
+    --ok: #0e7654;
+    --warn: #855500;
+    --err: #b3261e;
+    --selection: #cfe2ff;
   }}
 }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
-  font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }}
-h1 {{ font-size: 20px; margin: 0 0 2px; }}
-h2 {{ font-size: 13px; text-transform: uppercase; letter-spacing: .06em;
-  color: var(--muted); margin: 0 0 10px; }}
+html {{ -webkit-text-size-adjust: 100%; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}}
+::selection {{ background: var(--selection); color: var(--fg); }}
 a {{ color: var(--accent); text-decoration: none; }}
-.top {{ display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between;
-  align-items: flex-end; margin-bottom: 16px; }}
-.muted {{ color: var(--muted); }}
-.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }}
-.card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-  padding: 14px 16px; min-width: 0; }}
-.badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px;
-  font-weight: 600; border: 1px solid transparent; }}
-.badge.ok {{ color: var(--ok); border-color: var(--ok); }}
-.badge.warn {{ color: var(--warn); border-color: var(--warn); }}
-.badge.err {{ color: var(--err); border-color: var(--err); }}
-.badge.active {{ color: var(--accent); border-color: var(--accent); }}
-pre {{ background: var(--code); border: 1px solid var(--border); border-radius: 8px;
-  padding: 12px; overflow: auto; max-height: 460px; margin: 0; white-space: pre-wrap;
-  word-break: break-word; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
+a:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }}
+h1 {{ margin: 0; font-size: 18px; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }}
+h2 {{ margin: 0; font-size: 13px; line-height: 1.3; font-weight: 600; letter-spacing: 0; }}
+.sr-only {{
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}}
+.page {{ max-width: 1480px; margin: 0 auto; padding: 24px 24px 36px; }}
+.topbar {{
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+  gap: 10px 24px; margin-bottom: 16px;
+}}
+.identity {{ min-width: 0; }}
+.run-line {{
+  margin-top: 4px; color: var(--muted); font: 12.5px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}}
+.meta {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  color: var(--muted); font-size: 12px;
+}}
+.meta-item {{ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }}
+.status-band {{
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 14px 24px; padding: 16px 18px; margin-bottom: 16px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 14px;
+}}
+.state-block {{ display: flex; align-items: center; gap: 12px; min-width: 0; }}
+.state-word {{
+  font-size: 22px; line-height: 1.15; font-weight: 650; letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}}
+.dot {{
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  flex: 0 0 auto; background: var(--muted);
+}}
+.dot.ok {{ background: var(--ok); }}
+.dot.warn {{ background: var(--warn); }}
+.dot.err {{ background: var(--err); }}
+.dot.active {{ background: var(--accent); }}
+.dot.past {{ background: var(--border-strong); }}
+.state-dot {{ width: 10px; height: 10px; }}
+.state-dot.active {{ animation: breathe 2.8s ease-in-out infinite; }}
+@keyframes breathe {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.45; }} }}
+.facts {{ display: flex; flex-wrap: wrap; gap: 10px 28px; margin: 0; }}
+.facts div {{ display: flex; flex-direction: column; gap: 2px; }}
+dt {{ color: var(--muted); font-size: 11.5px; line-height: 1.3; }}
+dd {{ margin: 0; font-size: 13px; line-height: 1.4; }}
+.layout {{
+  display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr);
+  grid-template-areas:
+    "timeline side"
+    "probes side"
+    "probes metrics"
+    "probes cluster"
+    "log log";
+  gap: 16px; align-items: start;
+}}
+.timeline-panel {{ grid-area: timeline; }}
+.side-panel {{ grid-area: side; }}
+.probes-panel {{ grid-area: probes; }}
+.metrics-panel {{ grid-area: metrics; }}
+.cluster-panel {{ grid-area: cluster; }}
+.log-panel {{ grid-area: log; }}
+.panel {{
+  min-width: 0; padding: 16px 18px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 14px;
+}}
+.panel-head {{
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 6px 12px; margin-bottom: 12px;
+}}
+.panel-meta {{ color: var(--muted); font-size: 11.5px; line-height: 1.3; }}
+.side-panel {{ padding: 0; }}
+.side-section {{ padding: 15px 18px; }}
+.side-section + .side-section {{ border-top: 1px solid var(--border); }}
+.side-section .panel-head {{ margin-bottom: 10px; }}
+.kv-main {{ display: flex; align-items: center; gap: 8px; }}
+.model-root {{
+  margin-top: 6px; color: var(--muted); font-size: 11.5px; line-height: 1.45;
+  overflow-wrap: anywhere;
+}}
+.field-list {{ margin: 0; display: flex; flex-direction: column; gap: 8px; }}
+.field-list div {{
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px;
+  align-items: baseline;
+}}
+.field-list dd {{ font-size: 12.5px; text-align: right; overflow-wrap: anywhere; }}
+.timeline {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }}
+.timeline-item {{
+  display: grid; grid-template-columns: minmax(0, 9.5rem) 8px minmax(0, 1fr);
+  gap: 10px; align-items: center; padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}}
+.timeline-item:last-child {{ border-bottom: 0; }}
+.timeline-time {{ color: var(--muted); font-size: 11px; }}
+.timeline-state {{ font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }}
+.timeline-item.current .timeline-state {{ color: var(--fg); font-weight: 650; }}
+.timeline-empty {{ color: var(--muted); font-size: 12.5px; padding: 8px 0; }}
+.table-wrap {{
+  max-width: 100%; overflow: auto; scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}}
+.probes-panel .table-wrap {{ max-height: 430px; }}
 table {{ width: 100%; border-collapse: collapse; }}
-td, th {{ padding: 5px 6px; border-bottom: 1px solid var(--border); text-align: left;
-  vertical-align: top; }}
-th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; }}
-.runs a {{ display: flex; justify-content: space-between; gap: 8px; padding: 6px 0;
-  border-bottom: 1px solid var(--border); color: var(--fg); }}
-.runs a.selected {{ color: var(--accent); font-weight: 600; }}
-.stack {{ display: flex; flex-direction: column; gap: 8px; }}
-.scroll {{ max-height: 360px; overflow: auto; }}
+.data-table th {{
+  position: sticky; top: 0; z-index: 1; padding: 0 8px 8px;
+  background: var(--surface); border-bottom: 1px solid var(--border-strong);
+  color: var(--muted); font-size: 11.5px; font-weight: 500; text-align: left;
+  white-space: nowrap;
+}}
+.data-table td {{
+  padding: 9px 8px; border-bottom: 1px solid var(--border);
+  vertical-align: top; font-size: 12px; line-height: 1.45;
+}}
+.data-table tbody tr:last-child td {{ border-bottom: 0; }}
+.data-table th:first-child, .data-table td:first-child {{ padding-left: 0; }}
+.data-table th:last-child, .data-table td:last-child {{ padding-right: 0; }}
+.data-table .num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+.status-cell {{ white-space: nowrap; }}
+.status-cell .dot {{ margin-right: 6px; vertical-align: 1px; }}
+.status-text {{ font-size: 12px; }}
+.probe-name {{ color: var(--muted); white-space: nowrap; }}
+.probe-detail {{ color: var(--fg); overflow-wrap: anywhere; }}
+.node-list {{ display: flex; flex-direction: column; }}
+.node-row {{
+  display: grid; grid-template-columns: minmax(7.2rem, auto) minmax(0, 1fr) auto;
+  gap: 8px 14px; align-items: baseline; padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+}}
+.node-row:last-child {{ border-bottom: 0; }}
+.node-name {{ color: var(--fg); white-space: nowrap; }}
+.node-detail {{ display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; min-width: 0; }}
+.node-status {{ color: var(--muted); font-size: 12px; white-space: nowrap; }}
+.node-guard {{ color: var(--muted); font-size: 11.5px; white-space: nowrap; }}
+.raw-line {{ padding: 6px 0; overflow-wrap: anywhere; }}
+.runs {{ display: flex; flex-direction: column; gap: 2px; }}
+.run-row {{
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 8px 10px; margin: 0 -10px; border-radius: 8px; color: var(--fg);
+  text-decoration: none;
+}}
+.run-row:hover {{ background: var(--surface-2); text-decoration: none; }}
+.run-row.selected {{ background: var(--surface-2); color: var(--accent); }}
+.run-key {{ font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; }}
+.run-state {{
+  display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
+  font-size: 11.5px; white-space: nowrap;
+}}
+.muted {{ color: var(--muted); }}
+.mono {{ font-family: var(--mono); }}
+.empty-state {{ color: var(--muted); font-size: 12.5px; padding: 4px 0; }}
+.log-panel pre {{
+  margin: 0; padding: 14px 16px; max-height: 460px; overflow: auto;
+  background: var(--surface-3); border: 1px solid var(--border); border-radius: 10px;
+  white-space: pre-wrap; word-break: break-word; font: 12px/1.55 var(--mono);
+  color: var(--fg); scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+}}
+pre::-webkit-scrollbar, .table-wrap::-webkit-scrollbar {{ width: 8px; height: 8px; }}
+pre::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb {{
+  background: var(--border-strong); border-radius: 4px;
+}}
+pre::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track {{ background: transparent; }}
+@media (max-width: 1100px) {{
+  .layout {{
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "timeline" "side" "probes" "metrics" "cluster" "log";
+  }}
+}}
+@media (max-width: 640px) {{
+  .page {{ padding: 16px 14px 28px; }}
+  .status-band {{ padding: 14px; }}
+  .state-word {{ font-size: 20px; }}
+  .facts {{ gap: 8px 18px; }}
+  .node-row {{ grid-template-columns: minmax(0, 1fr); gap: 3px; }}
+  .node-guard {{ white-space: normal; }}
+  .field-list dd {{ text-align: left; }}
+  .probes-table thead {{ display: none; }}
+  .probes-table, .probes-table tbody, .probes-table tr, .probes-table td {{ display: block; }}
+  .probes-table tr {{
+    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px;
+    padding: 10px 0; border-bottom: 1px solid var(--border);
+  }}
+  .probes-table tr:last-child {{ border-bottom: 0; }}
+  .probes-table td {{ border: 0; padding: 0; }}
+  .probes-table .status-cell {{ grid-column: 1; }}
+  .probes-table .probe-name {{ grid-column: 2; white-space: normal; }}
+  .probes-table .probe-detail {{ grid-column: 1 / -1; color: var(--muted); padding-top: 2px; }}
+  .metrics-table thead {{ display: none; }}
+  .metrics-table, .metrics-table tbody, .metrics-table tr, .metrics-table td {{ display: block; }}
+  .metrics-table tr {{
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3px 14px;
+    padding: 10px 0; border-bottom: 1px solid var(--border);
+  }}
+  .metrics-table tr:last-child {{ border-bottom: 0; }}
+  .metrics-table td {{ border: 0; padding: 0; }}
+  .metrics-table td:first-child {{ grid-column: 1 / -1; color: var(--muted); }}
+  .metrics-table td.num {{ text-align: left; white-space: normal; }}
+  .metrics-table td.num::before {{
+    content: attr(data-label) " "; color: var(--muted); font-size: 11.5px;
+  }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  .state-dot.active {{ animation: none; }}
+}}
 </style>
 </head>
 <body>
-<div class="top">
-  <div>
-    <h1>Spark Upgrade Dashboard</h1>
-    <div class="muted">{title}</div>
-  </div>
-  <div class="muted">{esc(snap.get("generated", ""))} UTC · refresh {refresh}s</div>
-</div>
-
-<div class="grid">
-  <section class="card">
-    <h2>Run state</h2>
-    <div class="stack">
-      <div>{state_html}</div>
-      <div>elapsed <b>{esc(elapsed)}</b></div>
-      <div class="muted">branch {esc(git.get("branch", "?"))} · commit {esc(git.get("head", "?"))}</div>
+<div class="page">
+  <header class="topbar">
+    <div class="identity">
+      <h1>Spark Upgrade Dashboard</h1>
+      <div class="run-line">{title}</div>
     </div>
-  </section>
-  <section class="card">
-    <h2>Model API</h2>
-    {model_html}
-  </section>
-  <section class="card">
-    <h2>Hold</h2>
-    {hold_html}
-  </section>
-  <section class="card">
-    <h2>Checks</h2>
-    <div class="stack">
-      <div>doctor: {doctor_html}</div>
-      <div>bench: {bench_html}</div>
+    <div class="meta" aria-label="Refresh status">
+      <span class="meta-item"><span class="dot ok" aria-hidden="true"></span>auto-refresh {refresh}s</span>
+      <span class="meta-item mono">{esc(snap.get("generated", ""))} UTC</span>
     </div>
-  </section>
-</div>
+  </header>
 
-<div class="grid" style="margin-top:14px">
-  <section class="card">
-    <h2>Timeline</h2>
-    <table><thead><tr><th>UTC</th><th>State</th></tr></thead><tbody>{timeline}</tbody></table>
+  <section class="status-band" aria-label="Run status">
+    <h2 class="sr-only">Run state</h2>
+    <div class="state-block">
+      <span class="dot state-dot {state_cls}" aria-hidden="true"></span>
+      <span class="state-word">{esc(state_text)}</span>
+    </div>
+    <dl class="facts">
+      <div><dt>elapsed</dt><dd>{esc(elapsed)}</dd></div>
+      <div><dt>branch</dt><dd class="mono">{esc(git.get("branch", "?"))}</dd></div>
+      <div><dt>commit</dt><dd class="mono">{esc(git.get("head", "?"))}</dd></div>
+    </dl>
   </section>
-  <section class="card">
-    <h2>Cluster</h2>
-    <div class="stack">{cluster_rows}</div>
-  </section>
-  <section class="card">
-    <h2>Recent runs</h2>
-    <div class="runs">{runs_html}</div>
-  </section>
-</div>
 
-<div class="grid" style="margin-top:14px">
-  <section class="card">
-    <h2>Probes</h2>
-    {probes_html}
-  </section>
-  <section class="card">
-    <h2>{esc(metrics_title)}</h2>
-    {metrics_html}
-  </section>
-</div>
+  <main class="layout">
+    <section class="panel timeline-panel">
+      <div class="panel-head"><h2>Timeline</h2><span class="panel-meta">{stages_meta}</span></div>
+      <ol class="timeline">{timeline}</ol>
+    </section>
 
-<section class="card" style="margin-top:14px">
-  <h2>Latest log</h2>
-  <pre id="log">{log_html}</pre>
-</section>
-<script>const log = document.getElementById("log"); log.scrollTop = log.scrollHeight;</script>
+    <aside class="panel side-panel" aria-label="Run context">
+      <section class="side-section">
+        <div class="panel-head"><h2>Model API</h2></div>
+        {model_html}
+      </section>
+      <section class="side-section">
+        <div class="panel-head"><h2>Hold</h2></div>
+        {hold_html}
+      </section>
+      <section class="side-section">
+        <div class="panel-head"><h2>Checks</h2></div>
+        <dl class="field-list">
+          <div><dt>doctor</dt><dd>{doctor_html}</dd></div>
+          <div><dt>bench</dt><dd>{bench_html}</dd></div>
+        </dl>
+      </section>
+      <section class="side-section">
+        <div class="panel-head"><h2>Recent runs</h2></div>
+        <nav class="runs" aria-label="Recent runs">{runs_html}</nav>
+      </section>
+    </aside>
+
+    <section class="panel probes-panel">
+      <div class="panel-head"><h2>Probes</h2><span class="panel-meta">{probe_meta}</span></div>
+      {probes_html}
+    </section>
+
+    <section class="panel metrics-panel">
+      <div class="panel-head"><h2>{esc(metrics_title)}</h2><span class="panel-meta">latest sample</span></div>
+      {metrics_html}
+    </section>
+
+    <section class="panel cluster-panel">
+      <div class="panel-head"><h2>Cluster</h2></div>
+      <div class="node-list">{cluster_html}</div>
+    </section>
+
+    <section class="panel log-panel">
+      <div class="panel-head"><h2>Latest log</h2><span class="panel-meta">{log_meta}</span></div>
+      <pre id="log" aria-label="Latest log output">{log_html}</pre>
+    </section>
+  </main>
+</div>
+<script>const log = document.getElementById("log"); if (log) log.scrollTop = log.scrollHeight;</script>
 </body>
 </html>
 """
