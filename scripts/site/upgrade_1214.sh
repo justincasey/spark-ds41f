@@ -37,6 +37,10 @@ OLD_MAP=config/nodes-switched.site-1126.local.json
 LOG_ROOT=$ROOT/results/private/upgrade-1214
 ROLLBACK_RUNNING=0
 HEARTBEAT_PID=
+SWAP_ACTIVE=0
+SWAP_DONE=0
+HOLD_TAKEN=0
+EXIT_HANDLED=0
 
 usage() {
   sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
@@ -159,6 +163,7 @@ json.dump({
 }, open(sys.argv[1], "w"), indent=2)
 PY
   log "took $HOLD for $HOLDER"
+  HOLD_TAKEN=1
 }
 
 hold_heartbeat_start() {
@@ -174,7 +179,6 @@ PY
     done
   ) &
   HEARTBEAT_PID=$!
-  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
 }
 
 hold_remove() {
@@ -183,6 +187,7 @@ hold_remove() {
   holder=$(hold_holder)
   [ "$holder" = "$HOLDER" ] || { warn "not removing $HOLD held by '${holder:-unknown}'"; return 0; }
   rm -f "$HOLD"
+  HOLD_TAKEN=0
   log "released $HOLD"
 }
 
@@ -217,6 +222,7 @@ init_log() {
 write_state() {
   [ -n "${LOG_DIR:-}" ] || return 0
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >"$LOG_DIR/state"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG_DIR/states.log"
 }
 
 check_labels() {
@@ -350,7 +356,7 @@ assert_engram() {
 }
 
 assert_doctor() {
-  local out
+  local out warnings
   if ! out=$(spark doctor --live 2>&1); then
     printf '%s\n' "$out"
     die "doctor --live failed"
@@ -359,7 +365,11 @@ assert_doctor() {
     printf '%s\n' "$out"
     die "doctor --live reported errors"
   fi
-  log "doctor --live passed with the site's accepted warnings"
+  warnings=$(grep -c '^WARN' <<<"$out" || true)
+  if [ -n "${LOG_DIR:-}" ]; then
+    printf '%s\n' "$out" >"$LOG_DIR/doctor-live.txt"
+  fi
+  log "doctor --live passed with $warnings warnings"
 }
 
 verify_core() {
@@ -374,15 +384,44 @@ verify_core() {
   log "core verification passed for $dir"
 }
 
+bench_reference() {
+  python3 - "$ROOT" "$CONFIG" <<'PY'
+import json, os, sys
+root, config = sys.argv[1], sys.argv[2]
+site = json.load(open(os.path.join(root, "config/site.json")))
+cluster = json.load(open(os.path.join(root, config)))
+print(cluster["shapes"][site["shape"]].get("benchmark_reference") or "")
+PY
+}
+
 run_bench() {
+  local ref is_suite=0
+  local -a output_args=()
   if [ "${SKIP_BENCH:-0}" = 1 ]; then
     warn "bench skipped (SKIP_BENCH=1)"
+    if [ -n "${LOG_DIR:-}" ]; then printf 'skipped\n' >"$LOG_DIR/bench-status.txt"; fi
     return 0
   fi
-  if spark bench --allow-mismatch; then
+  ref=$(bench_reference)
+  if [ -n "$ref" ] && [ -f "$ROOT/$ref/suite.json" ]; then
+    is_suite=1
+  fi
+  if [ -n "${LOG_DIR:-}" ]; then
+    output_args=(--output "$LOG_DIR/bench")
+  fi
+  if spark bench --allow-mismatch ${output_args[@]+"${output_args[@]}"}; then
+    if [ "$is_suite" = 1 ]; then
+      warn "bench passed as a quality/decode gate but was not compared: $ref is a suite run; run bin/spark bench --suite for qualification"
+      if [ -n "${LOG_DIR:-}" ]; then
+        printf 'passed-uncompared %s\n' "$ref" >"$LOG_DIR/bench-status.txt"
+      fi
+    else
+      if [ -n "${LOG_DIR:-}" ]; then printf 'passed\n' >"$LOG_DIR/bench-status.txt"; fi
+    fi
     log "bench passed"
     return 0
   fi
+  if [ -n "${LOG_DIR:-}" ]; then printf 'failed\n' >"$LOG_DIR/bench-status.txt"; fi
   if [ "${STRICT_BENCH:-0}" = 1 ]; then
     die "bench failed (STRICT_BENCH=1)"
   fi
@@ -391,9 +430,17 @@ run_bench() {
 
 preflight() {
   cd "$ROOT"
-  local status
-  [ "$(git rev-parse --abbrev-ref HEAD)" = "$NEW_BRANCH" ] \
-    || die "head is on $(git rev-parse --abbrev-ref HEAD), expected $NEW_BRANCH"
+  local status branch head remote
+  git fetch -q origin "$NEW_BRANCH" || die "cannot fetch origin/$NEW_BRANCH"
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  head=$(git rev-parse HEAD)
+  remote=$(git rev-parse "origin/$NEW_BRANCH")
+  [ "$head" = "$remote" ] \
+    || die "HEAD $head is not published origin/$NEW_BRANCH $remote"
+  case "$branch" in
+    "$NEW_BRANCH"|HEAD) ;;
+    *) die "head is on $branch, expected $NEW_BRANCH or a detached HEAD at origin/$NEW_BRANCH" ;;
+  esac
   [ -z "$(git status --porcelain)" ] || die "checkout is dirty"
   [ -f config/site.json ] || die "missing config/site.json"
   [ -f "$LIVE_MAP" ] || die "missing $LIVE_MAP"
@@ -423,24 +470,39 @@ preflight() {
 }
 
 swap_all() {
+  local t0=$SECONDS t
+  SWAP_ACTIVE=1
   write_state STOPPING
+  t=$SECONDS
   spark cluster stop --apply
+  log "stop took $((SECONDS-t))s"
   write_state BUILDING
+  t=$SECONDS
   spark build prepare
   spark build check
   spark build image --apply
+  log "build took $((SECONDS-t))s"
   check_labels
   write_state SYNCING
+  t=$SECONDS
   spark cluster sync --apply
+  log "sync took $((SECONDS-t))s"
+  if [ "$(git rev-parse --abbrev-ref HEAD)" = HEAD ]; then
+    git switch "$NEW_BRANCH" || warn "could not reattach $NEW_BRANCH after sync"
+  fi
   write_state STARTING
+  t=$SECONDS
   spark cluster start --replace --apply
+  log "start took $((SECONDS-t))s"
   write_state VERIFYING
+  t=$SECONDS
   verify_core "$NEW_DIR" "$NEW_IMAGE"
+  log "core verify took $((SECONDS-t))s"
   run_bench
-  trap - ERR
+  SWAP_DONE=1
   write_state OK
   hold_remove
-  log "swap complete: $NEW_IMAGE / $NEW_DIR"
+  log "swap complete: $NEW_IMAGE / $NEW_DIR in $((SECONDS-t0))s"
 }
 
 rollback_internal() {
@@ -463,8 +525,14 @@ rollback_internal() {
   cp "$OLD_MAP" "$LIVE_MAP" || return 1
   log "rollback: sync and start 1126"
   "$ROOT/bin/spark" --cluster-config "$CONFIG" cluster sync --apply || { log "rollback: sync failed"; return 1; }
+  if [ "$(git rev-parse --abbrev-ref HEAD)" = HEAD ]; then
+    git switch "$OLD_BRANCH" || true
+  fi
   "$ROOT/bin/spark" --cluster-config "$CONFIG" cluster start --replace --apply || { log "rollback: start failed"; return 1; }
-  verify_core "$OLD_DIR" "$OLD_IMAGE" || { log "rollback: verification failed"; return 1; }
+  if ! ( trap - EXIT; verify_core "$OLD_DIR" "$OLD_IMAGE" ); then
+    log "rollback: verification failed"
+    return 1
+  fi
   set -e
   write_state ROLLED_BACK
   hold_remove
@@ -472,20 +540,28 @@ rollback_internal() {
   return 0
 }
 
-on_error() {
+on_exit() {
   local code=$?
-  trap - ERR
+  [ "$EXIT_HANDLED" = 1 ] && return 0
+  EXIT_HANDLED=1
+  trap - ERR EXIT INT TERM
   set +e
-  log "FAILED (exit $code); rolling back"
-  write_state FAILED
-  if rollback_internal; then
-    log "rollback completed after failure"
-  else
-    write_state ROLLBACK_FAILED
-    warn "ROLLBACK FAILED; service may be down. See $LOG_DIR/swap.log"
-    warn "manual: bin/spark --cluster-config $CONFIG cluster stop --apply; git switch $OLD_BRANCH; cp $OLD_MAP $LIVE_MAP; bin/spark --cluster-config $CONFIG cluster sync --apply; bin/spark --cluster-config $CONFIG cluster start --replace --apply"
+  if [ -n "${HEARTBEAT_PID:-}" ]; then
+    kill "$HEARTBEAT_PID" 2>/dev/null || true
   fi
-  exit "$code"
+  if [ "$SWAP_ACTIVE" = 1 ] && [ "$SWAP_DONE" != 1 ] && [ "$ROLLBACK_RUNNING" != 1 ]; then
+    log "FAILED (exit $code); rolling back"
+    write_state FAILED
+    if rollback_internal; then
+      log "rollback completed after failure"
+    else
+      write_state ROLLBACK_FAILED
+      warn "ROLLBACK FAILED; service may be down. See $LOG_DIR/swap.log"
+      warn "manual: bin/spark --cluster-config $CONFIG cluster stop --apply; git switch $OLD_BRANCH; cp $OLD_MAP $LIVE_MAP; bin/spark --cluster-config $CONFIG cluster sync --apply; bin/spark --cluster-config $CONFIG cluster start --replace --apply"
+    fi
+  elif [ "$HOLD_TAKEN" = 1 ]; then
+    hold_remove
+  fi
 }
 
 verify_command() {
@@ -538,6 +614,9 @@ main() {
       done
       [ ${#NODE_NAMES[@]} -eq 4 ] || die "expected four nodes"
       init_log
+      trap on_exit EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
       hold_take
       hold_heartbeat_start
       prepare_map
@@ -545,17 +624,16 @@ main() {
         log "waiting ${START_DELAY_SECONDS}s before preflight (lets the caller's last request finish)"
         sleep "$START_DELAY_SECONDS"
       fi
-      if ! preflight; then
-        hold_remove
-        die "preflight failed; nothing changed"
-      fi
-      trap on_error ERR
+      preflight
       swap_all
       ;;
     rollback)
       [ "${1:-}" = --apply ] || die "rollback requires --apply"
       read -r CONTAINER IMAGE API WEIGHTS_ROOT OLD_DIR NEW_DIR < <(config_read)
       init_log
+      trap on_exit EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
       if rollback_internal; then
         log "rollback command completed"
       else
@@ -587,4 +665,6 @@ main() {
   esac
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
