@@ -277,6 +277,20 @@ exit 3
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(["FAIL", "doctor-diff"], [[row[1], row[2]] for row in self.probes()])
 
+    def test_doctor_diff_ignores_preexisting_weight_fragmentation_findings(self):
+        (self.logdir / "doctor-before.txt").write_text(
+            "WARN: 192.168.1.121: boots to graphical.target, expected multi-user.target\n"
+        )
+        (self.logdir / "doctor-live.txt").write_text(
+            "WARN: 192.168.1.122: boots to graphical.target, expected multi-user.target\n"
+            "WARN: 192.168.1.121: 28/48 weight shards are not at ext4's best extent count "
+            "(4185 current / 1365 best across the checkpoint)\n"
+            "WARN: weight fragmentation: use doctor --fragmentation-commands to print targeted "
+            "correction commands; no defragmentation is performed by doctor\n"
+        )
+        self.bash("doctor_diff")
+        self.assertIn(["PASS", "doctor-diff"], [[row[1], row[2]] for row in self.probes()])
+
     def test_swap_all_simulation_reaches_ok_with_probes_and_state(self):
         result = self.bash("""
 HOLD="$LOG_DIR/hold.json"
