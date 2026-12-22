@@ -290,6 +290,8 @@ exit 3
             "WARN: 192.168.1.122: boots to graphical.target, expected multi-user.target\n"
             "WARN: 192.168.1.121: 28/48 weight shards are not at ext4's best extent count "
             "(4185 current / 1365 best across the checkpoint)\n"
+            "WARN: recommend: defragment model weight shards (192.168.1.121) -> "
+            "run: bin/spark doctor --fragmentation-commands\n"
             "WARN: weight fragmentation: use doctor --fragmentation-commands to print targeted "
             "correction commands; no defragmentation is performed by doctor\n"
         )

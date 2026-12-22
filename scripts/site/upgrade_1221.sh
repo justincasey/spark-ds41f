@@ -637,6 +637,7 @@ def warns(path):
         # release's containers still differ, so this pre-existing host finding can
         # surface only after the swap. It is unaffected by the recipe change.
         if "weight shards are not at ext4's best extent count" in line \
+                or "defragment model weight shards" in line \
                 or line.startswith("WARN: weight fragmentation:"):
             continue
         line = re.sub(r"\((?:\d{1,3}\.){3}\d{1,3}(?:[^)]*)\)", "(<nodes>)", line)
@@ -806,11 +807,16 @@ swap_all() {
   log "stop took $((SECONDS-t))s"
   write_state BUILDING
   t=$SECONDS
-  spark build prepare
-  spark build check
-  spark build image --apply
-  log "build took $((SECONDS-t))s"
-  check_labels
+  if docker image inspect "$NEW_IMAGE" >/dev/null 2>&1; then
+    check_labels
+    log "reusing existing $NEW_IMAGE (labels match the recipe)"
+  else
+    spark build prepare
+    spark build check
+    spark build image --apply
+    log "build took $((SECONDS-t))s"
+    check_labels
+  fi
   write_state SYNCING
   t=$SECONDS
   spark cluster sync --apply
