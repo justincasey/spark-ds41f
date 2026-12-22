@@ -1,7 +1,7 @@
 """Offline simulation tests for the site upgrade workflow and dashboard.
 
 No engine, cluster, SSH, Docker or network outside a local mock HTTP server is
-touched. The Bash tests source scripts/site/upgrade_1214.sh and replace the
+touched. The Bash tests source scripts/site/upgrade_1221.sh and replace the
 cluster-facing functions with fixtures.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/site/upgrade_1214.sh"
+SCRIPT = ROOT / "scripts/site/upgrade_1221.sh"
 DASHBOARD = ROOT / "scripts/site/upgrade_dashboard.py"
 
 
@@ -51,11 +51,18 @@ class MockVLLM(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path == "/v1/models":
-            self._json({"object": "list", "data": [{
-                "id": "deepseek-v4.1-flash",
-                "root": "/hub/DeepSeek-V4.1-Flash-1214",
-                "max_model_len": self.server.max_model_len,
-            }]})
+            self._json({"object": "list", "data": [
+                {
+                    "id": "deepseek-v4.1-flash-lite",
+                    "root": "/hub/DeepSeek-V4.1-Flash-1214",
+                    "max_model_len": self.server.max_model_len,
+                },
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "root": "/hub/DeepSeek-V4.1-Flash-1214",
+                    "max_model_len": self.server.max_model_len,
+                },
+            ]})
             return
         self.send_error(404)
 
@@ -144,7 +151,7 @@ class BashProbeTests(MockServerMixin, unittest.TestCase):
             env.update(extra_env)
         script = f"""
 set -euo pipefail
-source "$REPO/scripts/site/upgrade_1214.sh"
+source "$REPO/scripts/site/upgrade_1221.sh"
 ROOT="$TEST_ROOT"
 CONFIG=config/cluster.json
 CONTAINER=spark-ds41f
@@ -173,6 +180,42 @@ assert_prefill
         statuses = {row[2]: row[1] for row in self.probes()}
         for name in ("health", "api", "arithmetic", "streaming", "tool-call", "prefill"):
             self.assertEqual(statuses.get(name), "PASS", name)
+
+    def test_kv_offload_probe_rejects_transfer_config_on_a_rank(self):
+        result = self.bash("""
+NODE_NAMES=(head)
+ssh_node() { echo '["vllm","serve","--kv-transfer-config","{}"]'; }
+assert_no_kv_offload
+""", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(["FAIL", "kv-offload"], [[row[1], row[2]] for row in self.probes()])
+
+    def test_config_read_uses_the_shared_1214_weights_for_both_sides(self):
+        result = self.bash("""
+read -r CONTAINER IMAGE API WEIGHTS_ROOT OLD_DIR NEW_DIR < <(config_read)
+printf '%s|%s|%s|%s|%s|%s\\n' "$CONTAINER" "$IMAGE" "$API" "$WEIGHTS_ROOT" "$OLD_DIR" "$NEW_DIR"
+""")
+        fields = result.stdout.strip().split("|")
+        self.assertEqual(fields[0], "spark-ds41f")
+        self.assertEqual(fields[1], "spark-ds41f:1221")
+        self.assertEqual(fields[2], "http://127.0.0.1:8000")
+        self.assertTrue(fields[3].endswith("/models"), fields[3])
+        self.assertEqual(fields[4], "DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(fields[5], "DeepSeek-V4.1-Flash-1214")
+
+    def test_doctor_baseline_keeps_warnings_when_old_release_drifts(self):
+        result = self.bash("""
+spark() {
+  echo "WARN: 192.168.1.121: host warning"
+  echo "ERROR: 192.168.1.121: image tag 'spark-ds41f:1214' differs"
+  return 1
+}
+doctor_baseline
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = (self.logdir / "doctor-before.txt").read_text()
+        self.assertIn("WARN: 192.168.1.121: host warning", saved)
+        self.assertIn(["PASS", "doctor-before"], [[row[1], row[2]] for row in self.probes()])
 
     def test_arithmetic_probe_records_fail_and_exits_nonzero(self):
         self.server.fail_arithmetic = True
@@ -242,10 +285,10 @@ HOLDER=justin
 NODE_NAMES=(head n1 n2 n3)
 NODE_RANKS=(0 1 2 3)
 CONTAINER=spark-ds41f
-NEW_IMAGE=spark-ds41f:1214
+NEW_IMAGE=spark-ds41f:1221
 NEW_DIR=DeepSeek-V4.1-Flash-1214
-OLD_IMAGE=spark-ds41f:1126
-OLD_DIR=DeepSeek-V4.1-Flash-1017
+OLD_IMAGE=spark-ds41f:1214
+OLD_DIR=DeepSeek-V4.1-Flash-1214
 PREFILL_PROBE_TOKENS=4
 EXPECTED_LABELS=$(python3 - "$ROOT/config/cluster.json" <<'PY'
 import json, sys
@@ -276,6 +319,7 @@ ssh_node() {
   local node=$1; shift
   local cmd="$*"
   case "$cmd" in
+    *"Config.Cmd"*) echo '["vllm","serve","/hub/DeepSeek-V4.1-Flash-1214"]' ;;
     *"docker inspect"*) echo "running 0 false sha256:sim" ;;
     *"ls -1 "*engram*)
       local rank=0
@@ -303,7 +347,7 @@ swap_all
             self.assertIn(expected, states)
         statuses = {row[2]: row[1] for row in self.probes()}
         for name in ("health", "api", "arithmetic", "streaming", "tool-call", "prefill",
-                     "engram", "logs", "doctor", "doctor-diff", "metrics-after", "core"):
+                     "kv-offload", "engram", "logs", "doctor", "doctor-diff", "metrics-after", "core"):
             self.assertEqual(statuses.get(name), "PASS", name)
         self.assertFalse((self.logdir / "hold.json").exists())
         commands = (self.logdir / "commands.log").read_text()
@@ -320,10 +364,10 @@ HOLDER=justin
 NODE_NAMES=(head)
 NODE_RANKS=(0)
 CONTAINER=spark-ds41f
-NEW_IMAGE=spark-ds41f:1214
+NEW_IMAGE=spark-ds41f:1221
 NEW_DIR=DeepSeek-V4.1-Flash-1214
-OLD_IMAGE=spark-ds41f:1126
-OLD_DIR=DeepSeek-V4.1-Flash-1017
+OLD_IMAGE=spark-ds41f:1214
+OLD_DIR=DeepSeek-V4.1-Flash-1214
 spark() {
   case "$1" in
     build) return 1 ;;
@@ -361,7 +405,7 @@ class DashboardTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.run = self.root / "results/private/upgrade-1214/20261214T230127Z"
+        self.run = self.root / "results/private/upgrade-1221/20261214T230127Z"
         self.run.mkdir(parents=True)
         (self.run / "state").write_text("2026-12-15T00:03:43Z OK\n")
         (self.run / "states.log").write_text(
@@ -370,7 +414,7 @@ class DashboardTests(unittest.TestCase):
         (self.run / "swap.log").write_text(
             "2026-12-14T23:01:27Z log: test\n"
             "2026-12-14T23:03:08Z preflight passed\n"
-            "2026-12-15T00:03:43Z swap complete: spark-ds41f:1214\n"
+            "2026-12-15T00:03:43Z swap complete: spark-ds41f:1221\n"
             "<script>alert(1)</script>\n"
         )
         (self.run / "probes.log").write_text(
@@ -383,12 +427,12 @@ class DashboardTests(unittest.TestCase):
         (self.run / "doctor-before.txt").write_text("WARN: old\nWARN: old2\n")
         (self.run / "doctor-live.txt").write_text("WARN: new\n")
         (self.run / "bench-status.txt").write_text("passed-uncompared suite\n")
-        (self.root / "results/private/upgrade-1214/latest").symlink_to(self.run)
+        (self.root / "results/private/upgrade-1221/latest").symlink_to(self.run)
 
     def snapshot(self):
         with mock.patch.object(self.dash, "cluster_status", return_value={"ok": True, "lines": ["node status"]}), \
              mock.patch.object(self.dash, "model_status", return_value={"ok": True, "id": "deepseek-v4.1-flash", "root": "/hub/DeepSeek-V4.1-Flash-1214"}), \
-             mock.patch.object(self.dash, "git_status", return_value={"ok": True, "head": "abc123", "branch": "site-1214"}), \
+             mock.patch.object(self.dash, "git_status", return_value={"ok": True, "head": "abc123", "branch": "site-1221"}), \
              mock.patch.object(self.dash, "hold_status", return_value=None):
             return self.dash.build_snapshot(self.root, "http://127.0.0.1:1/v1/models", self.root / "hold.json", self.run)
 
