@@ -1,0 +1,17 @@
+[Unit]
+Description=spark-ds41f upgrade dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=spark
+Group=spark
+WorkingDirectory=/home/spark/projects/spark-ds41f
+ExecStart=/usr/bin/python3 /home/spark/.local/share/spark-ds41f/upgrade_dashboard.py --root /home/spark/projects/spark-ds41f --host 0.0.0.0 --port 8090
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
