@@ -217,6 +217,11 @@ doctor_baseline
         self.assertIn("WARN: 192.168.1.121: host warning", saved)
         self.assertIn(["PASS", "doctor-before"], [[row[1], row[2]] for row in self.probes()])
 
+    def test_prefill_probe_sends_large_payload_without_argument_list_limit(self):
+        result = self.bash("assert_prefill", extra_env={"PREFILL_PROBE_TOKENS": "32768"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["PASS", "prefill"], [[row[1], row[2]] for row in self.probes()])
+
     def test_arithmetic_probe_records_fail_and_exits_nonzero(self):
         self.server.fail_arithmetic = True
         result = self.bash("assert_arithmetic", check=False)

@@ -503,7 +503,7 @@ print(json.dumps({
 PY
 )
   body=$(curl -fsS --max-time 240 "$API/v1/chat/completions" \
-    -H 'Content-Type: application/json' -d "$payload") \
+    -H 'Content-Type: application/json' --data-binary @- <<<"$payload") \
     || probe_fail prefill "request failed at ~$tokens tokens"
   if ! out=$(python3 - "$body" "$tokens" 2>&1 <<'PY'
 import json, sys
@@ -815,9 +815,6 @@ swap_all() {
   t=$SECONDS
   spark cluster sync --apply
   log "sync took $((SECONDS-t))s"
-  if [ "$(git rev-parse --abbrev-ref HEAD)" = HEAD ]; then
-    git switch "$NEW_BRANCH" || warn "could not reattach $NEW_BRANCH after sync"
-  fi
   write_state STARTING
   t=$SECONDS
   spark cluster start --replace --apply
@@ -842,10 +839,12 @@ rollback_internal() {
   log "rollback: stopping the current container"
   "$ROOT/bin/spark" --cluster-config "$CONFIG" cluster stop --apply || true
   log "rollback: switching to $OLD_BRANCH ($OLD_COMMIT)"
-  if ! git switch "$OLD_BRANCH"; then
-    git fetch origin || true
-    git switch --track "origin/$OLD_BRANCH" || { log "rollback: cannot check out $OLD_BRANCH"; return 1; }
+  git fetch -q origin "$OLD_BRANCH" || git fetch origin || true
+  if ! git cat-file -e "$OLD_COMMIT^{commit}" 2>/dev/null; then
+    log "rollback: commit $OLD_COMMIT is missing; cannot check it out"
+    return 1
   fi
+  git switch --detach "$OLD_COMMIT" || { log "rollback: cannot check out $OLD_COMMIT"; return 1; }
   if [ ! -f "$OLD_MAP" ]; then
     log "rollback: missing $OLD_MAP; cannot restore the 1214 node map"
     return 1
@@ -853,9 +852,6 @@ rollback_internal() {
   cp "$OLD_MAP" "$LIVE_MAP" || return 1
   log "rollback: sync and start 1214"
   "$ROOT/bin/spark" --cluster-config "$CONFIG" cluster sync --apply || { log "rollback: sync failed"; return 1; }
-  if [ "$(git rev-parse --abbrev-ref HEAD)" = HEAD ]; then
-    git switch "$OLD_BRANCH" || true
-  fi
   "$ROOT/bin/spark" --cluster-config "$CONFIG" cluster start --replace --apply || { log "rollback: start failed"; return 1; }
   if ! ( trap - EXIT; verify_core "$OLD_DIR" "$OLD_IMAGE" ); then
     log "rollback: verification failed"
