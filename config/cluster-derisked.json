@@ -1,0 +1,15 @@
+{
+  "extends": {
+    "config": "config/cluster.json",
+    "shape": "tp4-switched"
+  },
+  "set": {
+    "model": "v41-flash-1214-derisked"
+  },
+  "unset": [
+    "glp",
+    "lite",
+    "ultra"
+  ],
+  "notes": "Site toggle profile for Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 on tp4-switched: same spark-ds41f:1221 image, stock served name deepseek-v4.1-flash, stock-only (glp, lite and lora/ultra disabled), and no NVMe KV offload."
+}
